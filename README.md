@@ -8,6 +8,17 @@
 
 在 Mac 上使用 ADB 盘点小米手机的共享媒体，保存选定的原文件，把支持的 JPEG 动态照片转换成 Apple 实况照片，再通过 PhotoKit 写入独立相簿并回读校验。只有 `add` 会向「照片」图库新增内容。系统照片图库开启 iCloud 照片时，新增项目会随图库同步。
 
+> [!IMPORTANT]
+> **建议先把小米相册云同步改为「保留原片」，等原片全部下载完成，再开始迁移。**
+>
+> 在小米手机打开「相册 → 设置 → 相册云同步 → 存储方案」，将「优化存储空间」切换为「保留原片」。不同系统版本的入口可能略有差异。先确认手机有足够空间，连接稳定的 Wi-Fi 并接上电源。此设置可能下载整个图库，电脑上的日期筛选不会限制手机的下载范围。
+>
+> 能打开大图、长按能播放、显示同步完成，都不能单独证明本地已存有原件。切换前可以先做一次只读扫描，保存预览图里的原件指纹，下载后再比对。已经开始下载也可以立即留一份快照。**不要为获取指纹主动清理已经下载的原件。**
+
+[Agent 使用约定](AGENTS.md) · [自动核验原件](#自动核验原件)
+
+Agent 可先执行 `python3 mi2apple.py describe --json` 查看各命令的用法和读写范围。所有命令都支持 `--json`，只输出脱敏汇总。`ok: true` 表示命令执行成功。请检查 `originals` 返回的 `result.counts` 和 `result.next_actions`，遇到 `rescan_after_download` 时先等下载完成，再用新目录复查。
+
 ## 使用条件
 
 - macOS，Xcode Command Line Tools 中的 Swift 编译器，Python 3.11 或更高，adb、ffmpeg 和 ffprobe。在 Apple Silicon Mac 上测试过。
@@ -39,6 +50,37 @@ python3 mi2apple.py doctor
 ```
 
 工具只使用 Python 标准库。doctor 会在本机构建 Swift 辅助程序，检查图标与本地签名，不会访问图库。首次使用先选少量样本，保留手机原件并单独备份。系统「照片」会记录导入日期，且可能显示「从 Mi2Apple 保存」。按拍摄日期排序可查看原时间线。
+
+## 自动核验原件
+
+如果希望核验云端原件，可以用下面的流程替代第 1 步中的扫描。保留每次的快照，后续补下载时可重复传入多个 `--baseline`。
+
+```sh
+# 下载前留底。如果原片已经全部下载，且没有旧快照，可跳过此命令。
+python3 mi2apple.py scan private/before.json --json
+
+# 切换「保留原片」，等待手机完成下载，再核验
+python3 mi2apple.py originals private/audit --baseline private/before.json --json
+python3 mi2apple.py plan private/after-plan --snapshot private/audit/snapshot.json --json
+```
+
+没有历史快照时去掉 `--baseline private/before.json`，仍可筛查当前文件中的预览标记。手机模式先读文件头，再对与原件引用同名主干的候选计算摘要。加 `--all-files` 可查找改名的原件，会在手机端读取更多数据。核验单独导出的 Mac 文件夹时使用 `--folder /path/to/originals`，无需连接手机。输出目录应放在原片目录之外。
+
+| 状态 | 判定依据 | 如何处理 |
+|---|---|---|
+| `verified` | 文件内容 SHA-1 与小米预览图记录的原件引用一致 | 可进入下一步格式与实况校验 |
+| `preview` | 当前文件仍带有小米原件引用标记，疑似预览版 | 等待下载，必要时在手机上选择「下载原文件」 |
+| `unverified` | 缺少能证明原件身份的匹配证据 | 可能本来就是原片，不能按此状态认定为缩略图 |
+| `mismatch` | 原路径已有其他内容，与留存指纹不符 | 保留两个版本，核对编辑和改名情况 |
+| `review` | 文件异常、读取失败或核验期间发生变化 | 待下载稳定后复查 |
+
+`summary.json` 中 `counts` 按当前文件计数，`references` 按不同原件指纹计数，不能混用。每种状态都有独立的路径清单。只接受匹配原件时，从 `verified.txt` 选取少量路径保存到 `private/selection.txt`，执行以下命令。
+
+```sh
+python3 mi2apple.py prepare private/strict-batch --snapshot private/audit/snapshot.json --verified-only --list private/selection.txt --json
+```
+
+严格模式会在从手机复制后再次核对原件摘要。核验基于本地文件和历史引用，无法保证小米云账号里所有文件都已下载，无法证明没有旧指纹的照片曾经上传过云端，也不能证明动态图一定可用。Mac 目录核验报告不用于手机导入。
 
 ## 1. 扫描与整理
 

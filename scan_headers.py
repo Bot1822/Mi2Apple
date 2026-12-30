@@ -93,15 +93,12 @@ def read_group(group, limit=LIMIT):
         start += length
 
 
-def main():
-    target = Path(sys.argv[1])
-    if target.exists():
-        sys.exit("报告已存在，请指定新文件名")
-    rows = list(phone_index())
+def inspect_headers(rows):
     pics = [
         x
         for x in rows
-        if x["kind"] == "image"
+        if x["volume"] == "external_primary"
+        and x["kind"] == "image"
         and x["name"].lower().endswith((".jpg", ".jpeg"))
         and x["size"]
     ]
@@ -119,6 +116,15 @@ def main():
     ]
     for i in range(0, len(deeper), 32):
         read_group(deeper[i : i + 32], 262144)
+    return pics
+
+
+def main():
+    target = Path(sys.argv[1])
+    if target.exists():
+        sys.exit("报告已存在，请指定新文件名")
+    rows = list(phone_index())
+    pics = inspect_headers(rows)
     with open(
         target, "x", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)
     ) as out:

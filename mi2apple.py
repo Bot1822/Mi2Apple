@@ -2,6 +2,7 @@
 """Mi2Apple: prepare selected Android media, then import an explicit batch through PhotoKit."""
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -14,6 +15,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime
 from pathlib import Path
 
+import originals
 from check_originals import hashes, phone_path
 from inventory import MOTION
 from library_app import launch
@@ -40,6 +42,10 @@ def digest(path, algo="sha256"):
 def classify(row, cut):
     if row["local_date"] < cut:
         return "早期暂跳过"
+    if row.get("volume", "external_primary") != "external_primary" or row.get(
+        "original_status"
+    ) in {"review", "mismatch"}:
+        return "格式待核查"
     if row.get("read_error") or row.get("unexpected_header") or not row["size"]:
         return "格式待核查"
     if row.get("referenced_sha1"):
@@ -52,6 +58,7 @@ def classify(row, cut):
 def plan(snapshot, cut):
     rows = read(snapshot)
     for x in rows:
+        require(x.get("source") != "folder", "本地目录只支持核验，不作为手机快照")
         x["local_date"] = (
             datetime.fromtimestamp(int(x["taken_ms"]) / 1000).date().isoformat()
             if x["taken_ms"] not in ("NULL", "0")
@@ -144,7 +151,7 @@ def report(rows, out):
     print(body[-3])
 
 
-def prepare(rows, names, out):
+def prepare(rows, names, out, verified_only=False):
     require(not out.exists(), "请使用新批次目录，避免覆盖已有原片")
     require(out.parent.is_dir(), "请先创建批次的上级目录")
     selected = []
@@ -153,6 +160,11 @@ def prepare(rows, names, out):
         require(len(matches) == 1, "找不到文件或同名，使用相对路径指定 " + name)
         x = matches[0]
         require(x["status"] == "本地候选", name + " " + x["status"])
+        if verified_only:
+            require(
+                x.get("original_status") == "verified" and x.get("matched_sha1"),
+                "原件尚未校验",
+            )
         selected.append(x)
     require(
         len({x["name"].casefold() for x in selected}) == len(names),
@@ -178,6 +190,11 @@ def prepare(rows, names, out):
             and dict(hashes([path]))[path] == digest(src, "sha1"),
             "文件已变化，请重新扫描",
         )
+        if x.get("original_status") == "verified":
+            require(
+                digest(src, "sha1") == x.get("matched_sha1"),
+                "原件与历史引用不匹配，请重新核对",
+            )
         with src.open("rb") as f:
             head = f.read(262144)
         require(not REFERENCE.search(head), "检测到云端引用，需下载原文件")
@@ -213,6 +230,7 @@ def prepare(rows, names, out):
             }
         )
     write(out / "batch.json", entries)
+    return {"prepared": len(entries), "live": sum(bool(x["movie"]) for x in entries)}
 
 
 def submit(out, title, operation):
@@ -276,12 +294,61 @@ def submit(out, title, operation):
             row["resourceMatch"],
         )
 
+    return {
+        "operation": operation,
+        "checked": len(result),
+        "live": sum(x["live"] for x in result),
+        "favorite_mismatches": sum(not x["favoriteMatch"] for x in result),
+    }
+
+
+def contract(actions):
+    effects = {
+        "describe": "none",
+        "doctor": "local_build",
+        "scan": "read_phone",
+        "originals": "audit_phone_or_folder",
+        "plan": "local_plan_optional_phone_check",
+        "prepare": "copy_from_phone",
+        "add": "write_photos",
+        "verify": "read_photos",
+    }
+    return {
+        "commands": {
+            key: {"effect": effects[key], "usage": sub.format_usage().strip()}
+            for key, sub in actions.choices.items()
+        },
+        "original_states": list(originals.STATES),
+        "advice": "keep_originals_and_wait_for_download_before_migration",
+    }
+
 
 def main():
     os.umask(0o077)
-    BASE.mkdir(exist_ok=True)
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
+    parser.add_argument("--json", action="store_true", help="输出无文件名的 JSON 汇总")
+    actions.add_parser("describe", help="列出命令、写入影响与原件状态")
+    audit = actions.add_parser(
+        "originals", help="只读核对手机或本地文件与历史云原件指纹"
+    )
+    audit.add_argument("directory", type=Path, help="新建私有报告目录")
+    audit.add_argument(
+        "--baseline",
+        action="append",
+        type=Path,
+        default=[],
+        help="可重复指定历史快照或 plan.json",
+    )
+    audit.add_argument(
+        "--folder", type=Path, help="只检查 Mac 上的原片目录，无需连接手机"
+    )
+    audit.add_argument("--since", type=date.fromisoformat, default=date.min)
+    audit.add_argument(
+        "--all-files",
+        action="store_true",
+        help="计算所有手机候选文件的摘要，识别改名文件",
+    )
     actions.add_parser("doctor", help="检查依赖和编译环境，不访问照片图库")
     scan = actions.add_parser("scan", help="只读扫描手机共享媒体")
     scan.add_argument("snapshot", type=Path)
@@ -302,6 +369,11 @@ def main():
             )
         if action == "prepare":
             sub.add_argument("names", nargs="*")
+            sub.add_argument(
+                "--verified-only",
+                action="store_true",
+                help="只接受经过云原件指纹校验的文件",
+            )
             sub.add_argument("--list", type=Path, help="每行一个手机相对路径")
             sub.add_argument(
                 "--limit", type=int, default=30, help="单批条目上限，超出时拒绝执行"
@@ -309,6 +381,15 @@ def main():
         if action in ("add", "verify"):
             sub.add_argument("--album", required=True)
     args = parser.parse_args()
+    if args.action == "describe":
+        result = contract(actions)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return result
+    BASE.mkdir(exist_ok=True)
+    if args.action == "originals":
+        result = originals.run(args)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return result
     if args.action == "doctor":
         require(
             sys.platform == "darwin" and sys.version_info >= (3, 11),
@@ -326,15 +407,22 @@ def main():
         build("Live")
         build_app()
         print("编译、图标和签名检查通过。使用 adb devices 检查手机。")
+        return {"build": "ready"}
     elif args.action == "scan":
         subprocess.run(
             [sys.executable, ROOT / "scan_headers.py", args.snapshot], check=True
         )
+        items = read(args.snapshot)
+        return {
+            "files": len(items),
+            "preview_markers": sum(bool(x.get("referenced_sha1")) for x in items),
+        }
     elif args.action == "plan":
         rows = plan(args.snapshot, str(args.since))
         for batch in args.exclude_verified:
             mark_verified(rows, batch)
         report(rows, args.directory.resolve())
+        return {"files": len(rows), "counts": dict(Counter(x["status"] for x in rows))}
     elif args.action == "prepare":
         names = list(args.names)
         if args.list:
@@ -342,15 +430,82 @@ def main():
         require(
             0 < len(names) <= args.limit, "请明确指定一批原件，数量不得超过 --limit"
         )
-        prepare(plan(args.snapshot, str(args.since)), names, args.directory.resolve())
+        return prepare(
+            plan(args.snapshot, str(args.since)),
+            names,
+            args.directory.resolve(),
+            args.verified_only,
+        )
     else:
         with (BASE / "library.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            submit(args.directory.resolve(), args.album, args.action)
+            return submit(args.directory.resolve(), args.album, args.action)
+
+
+@contextlib.contextmanager
+def quiet():
+    # Silence both Python progress and child tools, including device paths on stderr.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved = [os.dup(n) for n in (1, 2)]
+    try:
+        with open(os.devnull, "w") as sink:
+            os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
+            yield
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        for n, fd in enumerate(saved, 1):
+            os.dup2(fd, n)
+            os.close(fd)
+
+
+def cli():
+    if "--json" not in sys.argv[1:]:
+        try:
+            main()
+            return 0
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            subprocess.SubprocessError,
+        ) as e:
+            sys.exit(str(e))
+    sys.argv.remove("--json")
+    envelope = {"schema_version": 1, "ok": False}
+    status = 1
+    try:
+        with quiet():
+            result = main()
+        envelope.update(ok=True, result=result)
+        status = 0
+    except SystemExit as e:
+        status = 2 if e.code else 0
+        if status:
+            envelope["error"] = "invalid_arguments"
+        else:
+            envelope.update(ok=True, result={"help": "use describe --json"})
+    except Exception as e:  # noqa: BLE001 - raw exceptions may disclose private paths
+        code = "operation_failed"
+        if isinstance(e, FileExistsError):
+            code = "output_exists"
+        elif isinstance(e, FileNotFoundError):
+            code = "missing_input_or_tool"
+        elif isinstance(e, subprocess.TimeoutExpired):
+            code = "timeout"
+        elif isinstance(e, (ValueError, KeyError, TypeError)):
+            code = "invalid_input_or_check_failed"
+        elif isinstance(e, subprocess.CalledProcessError):
+            code = "subprocess_failed"
+        elif isinstance(e, RuntimeError):
+            code = "device_or_library_error"
+        envelope["error"] = code
+    print(json.dumps(envelope, ensure_ascii=False))
+    return status
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
-        sys.exit(str(e))
+    sys.exit(cli())
