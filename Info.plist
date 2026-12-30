@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.mi2apple.library</string>
+<key>CFBundleName</key><string>Mi2Apple</string>
+<key>CFBundleIconFile</key><string>AppIcon.icns</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleExecutable</key><string>library</string>
+<key>NSPhotoLibraryUsageDescription</key><string>导入选定的小米照片，并核对实况配对、时间、位置和资源完整性。</string>
+<key>NSPhotoLibraryAddUsageDescription</key><string>将选定的照片添加到迁移相簿。</string>
+</dict></plist>
